@@ -123,7 +123,7 @@ ORDER BY
     pp.PaintID,
     ps.PackSizeID DESC;
 
-/* Aggregate Inventory.Quantity and SalesOrderDetails.Quantity by (PaintID, PackSizeID) in 
+/* 9. Aggregate Inventory.Quantity and SalesOrderDetails.Quantity by (PaintID, PackSizeID) in 
 two separate CTEs, then combine them with a FULL OUTER JOIN so you can see combinations that 
 exist only in inventory, only in sales order details, or in both.  */
 
@@ -164,3 +164,233 @@ FULL OUTER JOIN SalesAgg AS s
 ORDER BY
     PaintID,
     PackSizeID;
+
+--------------------------------------------------------------------------------------------------
+
+/* 10. Find all (DealerName, City, PaintName, SizeInLiters, OrderDate, Quantity, Price) records where 
+a dealer ordered a paint product that belongs to a Category with 'Exterior' in its CategoryName and uses 
+a FinishType other than 'Matte'. Ensure every join is strictly inner so only complete, valid records are 
+returned.                                                                   */
+
+SELECT
+    d.DealerName,
+    d.City,
+    c.CategoryID,
+    pp.PaintName,
+    ps.SizeInLiters,
+    so.OrderDate,
+    sod.Quantity,
+    sod.Price
+FROM dbo.SalesOrder AS so
+INNER JOIN dbo.Dealer AS d
+    ON so.DealerID = d.DealerID
+INNER JOIN dbo.SalesOrderDetails AS sod
+    ON so.OrderID = sod.OrderID
+INNER JOIN dbo.PaintProduct AS pp
+    ON sod.PaintID = pp.PaintID
+INNER JOIN dbo.PackSize AS ps
+    ON sod.PackSizeID = ps.PackSizeID
+INNER JOIN dbo.Category AS c
+    ON pp.CategoryID = c.CategoryID
+INNER JOIN dbo.FinishType AS ft
+    ON pp.FinishTypeID = ft.FinishTypeID
+WHERE c.CategoryName = 'Exterior'
+  AND ft.FinishTypeName <> 'Matte'
+
+/* 11. Identify all PaintProducts (PaintID, PaintName) that have been produced in at least 
+one ProductionBatch, have at least one assigned color in PaintColor, yet have zero matching rows in 
+Inventory across all dealers.                   */  
+
+SELECT DISTINCT
+    pp.PaintID,
+    pp.PaintName
+FROM dbo.PaintProduct AS pp
+INNER JOIN dbo.ProductionBatch AS pb
+    ON pp.PaintID = pb.PaintID
+INNER JOIN dbo.PaintColor AS pc
+    ON pp.PaintID = pc.PaintID
+LEFT JOIN dbo.Inventory AS i
+    ON pp.PaintID = i.PaintID
+WHERE i.PaintID IS not NULL
+ORDER BY
+    pp.PaintID;
+
+
+ /* 12. Using a self-join on Dealer, pair distinct dealers located in the same City 
+ (d1.DealerID < d2.DealerID) and return their names, city, and each dealer's count of SalesOrders 
+ (including 0 if a dealer has no orders).                       */
+
+ WITH DealerOrderCounts AS (
+    SELECT
+        d.DealerID,
+        d.DealerName,
+        d.City,
+        COUNT(so.OrderID) AS OrderCount
+    FROM dbo.Dealer AS d
+    LEFT JOIN dbo.SalesOrder AS so
+        ON d.DealerID = so.DealerID
+    GROUP BY
+        d.DealerID,
+        d.DealerName,
+        d.City
+)
+SELECT
+    d1.DealerName AS Dealer1Name,
+    d2.DealerName AS Dealer2Name,
+    d1.City,
+    d1.OrderCount AS Dealer1OrderCount,
+    d2.OrderCount AS Dealer2OrderCount
+FROM DealerOrderCounts AS d1
+INNER JOIN DealerOrderCounts AS d2
+    ON d1.City = d2.City
+   AND d1.DealerID < d2.DealerID
+ORDER BY
+    d1.City,
+    d1.DealerName,
+    d2.DealerName;
+
+/* 13. Join SalesOrder with ProductionBatch (via SalesOrderDetails and PaintProduct) where a batch 
+of the same PaintID was produced within 30 days before the order date (pb.BatchDate BETWEEN 
+DATEADD(DAY, -30, so.OrderDate) AND so.OrderDate). Return the order ID, paint name, order date, 
+batch date, and day gap.                    */
+
+SELECT
+    so.OrderID,
+    pp.PaintName,
+    so.OrderDate,
+    pb.BatchID,
+    pb.BatchDate,
+    DATEDIFF(DAY, pb.BatchDate, so.OrderDate) AS DayGap
+FROM dbo.SalesOrder AS so
+INNER JOIN dbo.SalesOrderDetails AS sod
+    ON so.OrderID = sod.OrderID
+INNER JOIN dbo.PaintProduct AS pp
+    ON sod.PaintID = pp.PaintID
+INNER JOIN dbo.ProductionBatch AS pb
+    ON pp.PaintID = pb.PaintID
+   AND pb.BatchDate BETWEEN DATEADD(DAY, -30, so.OrderDate) AND so.OrderDate
+ORDER BY
+    so.OrderID,
+    pp.PaintName,
+    pb.BatchDate DESC;
+
+
+/* 14. Join PaintProduct and PackSize using CROSS JOIN, then LEFT JOIN to PaintPrice using a 
+composite condition (PaintID, PackSizeID, and EffectiveFrom <= '2026-12-10'). Return all combinations 
+and label whether a valid price existed on or before '2026-12-10'.      */
+
+SELECT
+    pp.PaintID,
+    pp.PaintName,
+    ps.PackSizeID,
+    ps.SizeInLiters,
+    CASE
+        WHEN COUNT(pr.PriceID) > 0 THEN 'Valid Price Existed'
+        ELSE 'No Valid Price'
+    END AS PriceStatus
+FROM dbo.PaintProduct AS pp
+CROSS JOIN dbo.PackSize AS ps
+LEFT JOIN dbo.PaintPrice AS pr
+    ON pr.PaintID = pp.PaintID
+   AND pr.PackSizeID = ps.PackSizeID
+   AND pr.EffectiveFrom <= '2026-12-10'
+GROUP BY
+    pp.PaintID,
+    pp.PaintName,
+    ps.PackSizeID,
+    ps.SizeInLiters
+ORDER BY
+    pp.PaintID,
+    ps.PackSizeID;
+
+/* 15. Join Complaint, SalesOrder, and Dealer so that for each Dealer who has at least one complaint, 
+you return only their most recent complaint (ordered by ComplaintDate DESC, ComplaintID DESC).  */
+
+WITH RankedComplaints AS (
+    SELECT
+        d.DealerID,
+        d.DealerName,
+        d.City,
+        so.OrderID,
+        so.OrderDate,
+        c.ComplaintID,
+        c.ComplaintDate,
+        ROW_NUMBER() OVER (
+            PARTITION BY d.DealerID
+            ORDER BY c.ComplaintDate DESC, c.ComplaintID DESC
+        ) AS rn
+    FROM dbo.Complaint AS c
+    INNER JOIN dbo.SalesOrder AS so
+        ON c.OrderID = so.OrderID
+    INNER JOIN dbo.Dealer AS d
+        ON so.DealerID = d.DealerID
+)
+SELECT
+    DealerID,
+    DealerName,
+    City,
+    OrderID,
+    OrderDate,
+    ComplaintID,
+    ComplaintDate
+FROM RankedComplaints
+WHERE rn = 1
+ORDER BY
+    DealerID;
+
+/* 16. Compute SUM(Quantity * Price) per OrderID from SalesOrderDetails and compare it 
+against SalesOrder.TotalAmount using a FULL OUTER JOIN on OrderID, surfacing any orders with a 
+discrepancy (ABS(HeaderTotal - DetailTotal) > 0.01), missing header, or missing details.  */
+
+WITH DetailTotals AS (
+    SELECT
+        OrderID,
+        SUM(Quantity * Price) AS DetailTotal
+    FROM dbo.SalesOrderDetails
+    GROUP BY OrderID
+)
+SELECT
+    COALESCE(so.OrderID, dt.OrderID) AS OrderID,
+    so.TotalAmount                   AS HeaderTotal,
+    dt.DetailTotal                   AS DetailTotal,
+    CASE
+        WHEN so.OrderID IS NULL THEN 'Missing Header'
+        WHEN dt.OrderID IS NULL THEN 'Missing Details'
+        ELSE 'Amount Discrepancy'
+    END AS IssueType
+FROM dbo.SalesOrder AS so
+FULL OUTER JOIN DetailTotals AS dt
+    ON so.OrderID = dt.OrderID
+WHERE so.OrderID IS NULL
+   OR dt.OrderID IS NULL
+   OR ABS(so.TotalAmount - dt.DetailTotal) > 0.01
+ORDER BY
+    OrderID;
+
+/* 17. Join Vendor and Plant where Vendor.City = Plant.Location, and LEFT JOIN 
+VendorMaterial + RawMaterial so you see every local vendor–plant city match along with any materials 
+that vendor supplies (or NULLs if the vendor supplies no materials yet). */
+
+SELECT
+    p.PlantID,
+    p.PlantName,
+    p.Location,
+    v.VendorID,
+    v.VendorName,
+    v.City,
+    rm.MaterialID,
+    rm.MaterialName,
+    rm.Unit,
+    vm.Rate
+FROM dbo.Vendor AS v
+INNER JOIN dbo.Plant AS p
+    ON v.City = p.Location
+LEFT JOIN dbo.VendorMaterial AS vm
+    ON v.VendorID = vm.VendorID
+LEFT JOIN dbo.RawMaterial AS rm
+    ON vm.MaterialID = rm.MaterialID
+ORDER BY
+    p.Location,
+    p.PlantName,
+    v.VendorName,
+    rm.MaterialName;
