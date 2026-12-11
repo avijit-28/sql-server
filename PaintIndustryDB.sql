@@ -394,3 +394,156 @@ ORDER BY
     p.PlantName,
     v.VendorName,
     rm.MaterialName;
+
+/* 18.  Join Complaint, SalesOrder, and Dealer so that for each Dealer who has at least one 
+complaint, you return only their most recent complaint (ordered by ComplaintDate DESC, ComplaintID DESC). */
+
+
+WITH RankedComplaints AS (
+    SELECT
+        d.DealerID,
+        d.DealerName,
+        d.City,
+        so.OrderID,
+        so.OrderDate,
+        c.ComplaintID,
+        c.ComplaintDate,
+        ROW_NUMBER() OVER (
+            PARTITION BY d.DealerID
+            ORDER BY c.ComplaintDate DESC, c.ComplaintID DESC
+        ) AS rn
+    FROM dbo.Complaint AS c
+    INNER JOIN dbo.SalesOrder AS so
+        ON c.OrderID = so.OrderID
+    INNER JOIN dbo.Dealer AS d
+        ON so.DealerID = d.DealerID
+)
+SELECT
+    DealerID,
+    DealerName,
+    City,
+    OrderID,
+    OrderDate,
+    ComplaintID,
+    ComplaintDate
+FROM RankedComplaints
+WHERE rn = 1
+
+/* 19. Find distinct SalesOrders (OrderID, OrderDate, DealerName, TotalAmount) that include at least 
+one line item belonging to the 'Interior' category (CategoryName = 'Interior'). */
+
+SELECT DISTINCT
+    so.OrderID,
+    so.OrderDate,
+    d.DealerName,
+    so.TotalAmount
+FROM dbo.SalesOrder AS so
+INNER JOIN dbo.Dealer AS d
+    ON so.DealerID = d.DealerID
+INNER JOIN dbo.SalesOrderDetails AS sod
+    ON so.OrderID = sod.OrderID
+INNER JOIN dbo.PaintProduct AS pp
+        ON sod.PaintID = pp.PaintID
+    INNER JOIN dbo.Category AS c
+        ON pp.CategoryID = c.CategoryID
+    WHERE sod.OrderID = so.OrderID
+      AND c.CategoryName = 'Interior'
+
+
+/* 20. Find all Vendors (VendorID, VendorName, City) who supply at least 2 distinct raw 
+materials in VendorMaterial, along with their count of supplied materials and average Rate.         */
+
+SELECT
+    v.VendorID,
+    v.VendorName,
+    v.City,
+    COUNT(DISTINCT vm.MaterialID) AS MaterialCount,
+    AVG(vm.Rate) AS AvgRate
+FROM dbo.Vendor AS v
+INNER JOIN dbo.VendorMaterial AS vm
+    ON v.VendorID = vm.VendorID
+GROUP BY
+    v.VendorID,
+    v.VendorName,
+    v.City
+HAVING
+    COUNT(DISTINCT vm.MaterialID) >= 2
+ORDER BY
+    MaterialCount DESC, V.VendorID;
+
+
+/* 21. For each row in SalesOrderDetails, join PaintProduct, PackSize, and a subquery/CTE 
+giving the highest PriceID per (PaintID, PackSizeID) in PaintPrice to compare billed Price 
+against that MRP.       */
+
+WITH LatestPrice AS (
+    SELECT
+        PriceID,
+        PaintID,
+        PackSizeID,
+        EffectiveFrom,
+        MRP,
+        ROW_NUMBER() OVER (
+            PARTITION BY PaintID, PackSizeID
+            ORDER BY PriceID DESC
+        ) AS rn
+    FROM dbo.PaintPrice
+)
+SELECT
+    sod.OrderID,
+    sod.OrderDetailID,
+    pp.PaintName,
+    ps.SizeInLiters,
+    sod.Quantity,
+    sod.Price              AS BilledPrice,
+    lp.PriceID             AS LatestPriceID,
+    lp.MRP                 AS LatestMRP,
+    (sod.Price - lp.MRP)   AS PriceDifference,
+    CASE
+        WHEN lp.MRP IS NULL      THEN 'No MRP Found'
+        WHEN sod.Price = lp.MRP  THEN 'Matches MRP'
+        WHEN sod.Price > lp.MRP  THEN 'Above MRP'
+        ELSE 'Below MRP'
+    END AS ComparisonStatus
+FROM dbo.SalesOrderDetails AS sod
+INNER JOIN dbo.PaintProduct AS pp
+    ON sod.PaintID = pp.PaintID
+INNER JOIN dbo.PackSize AS ps
+    ON sod.PackSizeID = ps.PackSizeID
+LEFT JOIN LatestPrice AS lp
+    ON sod.PaintID = lp.PaintID
+   AND sod.PackSizeID = lp.PackSizeID
+   AND lp.rn = 1
+ORDER BY
+    sod.OrderID,
+    sod.OrderDetailID;
+
+
+/* 22. Using a self-join on PaintPrice for the same PaintID (and same EffectiveFrom date), 
+find pairs where one pack size has a strictly higher MRP than another pack size (p1.MRP > p2.MRP), 
+and join PaintProduct and PackSize to display readable names and sizes.     */
+
+SELECT
+    pp.PaintID,
+    pp.PaintName,
+    p1.EffectiveFrom,
+    ps1.SizeInLiters       AS HigherPackSizeLiters,
+    p1.MRP                 AS HigherMRP,
+    ps2.SizeInLiters       AS LowerPackSizeLiters,
+    p2.MRP                 AS LowerMRP,
+    (p1.MRP - p2.MRP)      AS MRPDifference
+FROM dbo.PaintPrice AS p1
+INNER JOIN dbo.PaintPrice AS p2
+    ON p1.PaintID = p2.PaintID
+   AND p1.EffectiveFrom = p2.EffectiveFrom
+   AND p1.PackSizeID <> p2.PackSizeID
+   AND p1.MRP > p2.MRP
+INNER JOIN dbo.PaintProduct AS pp
+    ON p1.PaintID = pp.PaintID
+INNER JOIN dbo.PackSize AS ps1
+    ON p1.PackSizeID = ps1.PackSizeID
+INNER JOIN dbo.PackSize AS ps2
+    ON p2.PackSizeID = ps2.PackSizeID
+ORDER BY
+    pp.PaintName,
+    p1.EffectiveFrom 
